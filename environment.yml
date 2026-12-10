@@ -1,0 +1,22 @@
+# Conda environment for InsertDiversity.
+# Versions are pinned to those in the "bio" env that insertdiversity.slurm runs with.
+#
+# Create (in an interactive job, not on the login node):
+#   conda env create -f environment.yml \
+#       -p /storage/project/r-mwhiteley3-0/hwilms3/conda/envs/insertdiversity
+name: insertdiversity
+channels:
+  - conda-forge
+  - bioconda
+  - nodefaults
+dependencies:
+  - python=3.14
+  - biopython=1.86
+  - pandas=3.0.3
+  - numpy=2.5.0
+  - matplotlib-base=3.10.8
+  - pyyaml=6.0.3
+  - plotly=6.8.0
+  - starcode=1.4
+  # Optional, only for tests/test_interactive.py (also needs system Chromium):
+  # - playwright

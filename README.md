@@ -56,9 +56,20 @@ InsertDiversity scans Illumina FASTQ files to identify reads containing user-def
 
 Core FASTA/FASTQ parsing uses Biopython. Ordered sample analysis also uses pandas, NumPy, and matplotlib. YAML configuration uses PyYAML; interactive trajectories use Plotly. Barcode collapsing uses Starcode.
 
+The recommended setup is the conda environment in `environment.yml`, which pins tested versions of all dependencies, including Starcode:
+
 ```bash
-conda install -c bioconda -c conda-forge biopython pandas numpy matplotlib pyyaml plotly starcode
+conda env create -f environment.yml          # creates an env named "insertdiversity"
+conda activate insertdiversity
+python -m unittest discover tests            # optional sanity check
 ```
+
+To create it at a specific location instead (e.g. outside a full home directory), use
+`conda env create -f environment.yml -p /path/to/envs/insertdiversity`.
+On an HPC cluster, run this inside an interactive or batch job rather than on a login node.
+
+`environment.lock.yml` records the exact build of every package from a tested install
+(linux-64) and can be used in place of `environment.yml` for a fully reproducible environment.
 
 Alternatively, install Python dependencies with `python -m pip install -r requirements.txt`
 and install Starcode separately on your `PATH`.
