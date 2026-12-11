@@ -356,6 +356,24 @@ def flag_flank_artifacts(
     return flagged
 
 
+def merge_flank_artifacts(cluster_info: Dict[str, dict], report_counts: Counter, flagged: Dict[str, dict]) -> None:
+    """Fold each flagged flank-artifact cluster into its parent cluster, as Starcode does for variants.
+
+    The artifact's reads are added to the parent's collapsed count, its exact sequences
+    become parent members (so they appear in collapsed_from_barcodes), and its row is removed.
+    """
+    for artifact, info in flagged.items():
+        parent = cluster_info[info["parent"]]
+        art = cluster_info.pop(artifact)
+        parent["collapsed_count"] += art["collapsed_count"]
+        for member in art["members"]:
+            parent["members"].append(member)
+            parent["member_exact_counts"][member] = art["member_exact_counts"][member]
+        parent.setdefault("merged_flank_artifacts", []).append(artifact)
+        parent["merged_flank_artifact_reads"] = parent.get("merged_flank_artifact_reads", 0) + art["collapsed_count"]
+        report_counts[info["parent"]] += report_counts.pop(artifact)
+
+
 def process_one_csv(
     in_csv: Path,
     out_csv: Path,
@@ -453,7 +471,15 @@ def process_one_csv(
             for barcode, count in barcode_counts.items()
         }
 
-    flank_artifacts = flag_flank_artifacts(cluster_info, **flank_artifact_settings) if flank_artifact_settings else {}
+    flank_artifacts: Dict[str, dict] = {}
+    flank_artifact_reads = 0
+    if flank_artifact_settings:
+        detect_settings = dict(flank_artifact_settings)
+        action = detect_settings.pop("action", "merge")
+        flank_artifacts = flag_flank_artifacts(cluster_info, **detect_settings)
+        flank_artifact_reads = sum(cluster_info[bc]["collapsed_count"] for bc in flank_artifacts)
+        if action == "merge":
+            merge_flank_artifacts(cluster_info, report_counts, flank_artifacts)
 
     # A real barcode must also have at least min_real_barcode_count reads (after collapsing,
     # when enabled). Set min_real_barcode_count to 1 to accept every Starcode canonical cluster.
@@ -495,6 +521,8 @@ def process_one_csv(
             "flank_artifact_of",
             "flank_artifact_upstream_fragment",
             "flank_artifact_downstream_fragment",
+            "merged_flank_artifacts",
+            "merged_flank_artifact_reads",
         ]
         rep = csv.DictWriter(f_rep, fieldnames=rep_fields)
         rep.writeheader()
@@ -539,6 +567,8 @@ def process_one_csv(
                     "flank_artifact_of": cluster.get("flank_artifact_of", ""),
                     "flank_artifact_upstream_fragment": cluster.get("flank_artifact_upstream_fragment", ""),
                     "flank_artifact_downstream_fragment": cluster.get("flank_artifact_downstream_fragment", ""),
+                    "merged_flank_artifacts": ";".join(cluster.get("merged_flank_artifacts", [])),
+                    "merged_flank_artifact_reads": cluster.get("merged_flank_artifact_reads", 0) or "",
                 }
             )
 
@@ -560,7 +590,7 @@ def process_one_csv(
         "collapsed_variants": len(barcode_counts) - len(report_counts),
         "starcode_unclustered_barcodes": sum(1 for cluster in cluster_info.values() if cluster["not_clustered_reason"]),
         "flank_artifact_barcodes": len(flank_artifacts),
-        "flank_artifact_reads": sum(cluster_info[bc]["collapsed_count"] for bc in flank_artifacts),
+        "flank_artifact_reads": flank_artifact_reads,
     }
 
 
@@ -572,6 +602,9 @@ def resolve_flank_artifact_settings(cfg: dict, cfg_path: Path) -> Optional[dict]
     """
     if not parse_bool(cfg.get("flag_flank_artifacts", True), default=True):
         return None
+    action = str(cfg.get("flank_artifact_action", "merge")).strip().lower()
+    if action not in ("merge", "flag"):
+        raise ValueError("flank_artifact_action must be 'merge' or 'flag'")
 
     bun_cfg: dict = {}
     full_cfg = load_config_file(cfg_path)
@@ -602,13 +635,14 @@ def resolve_flank_artifact_settings(cfg: dict, cfg_path: Path) -> Optional[dict]
         "max_downstream_extra": max_dn,
         "max_flank_mismatches": int(cfg.get("flank_artifact_max_mismatches", 1)),
         "max_core_mismatches": int(cfg.get("flank_artifact_max_core_mismatches", 1)),
+        "action": action,
         "min_parent_ratio": float(cfg.get("flank_artifact_min_parent_ratio", 2.0)),
     }
     if settings["max_flank_mismatches"] < 0 or settings["max_core_mismatches"] not in (0, 1):
         raise ValueError("flank_artifact_max_mismatches must be >= 0; flank_artifact_max_core_mismatches must be 0 or 1")
     if settings["min_parent_ratio"] < 1:
         raise ValueError("flank_artifact_min_parent_ratio must be >= 1")
-    print(f"Flank-artifact flagging: up to {max_up} upstream / {max_dn} downstream extra bases, "
+    print(f"Flank-artifact {action}: up to {max_up} upstream / {max_dn} downstream extra bases, "
           f"<= {settings['max_flank_mismatches']} mismatch(es) per flank fragment, "
           f"core <= {settings['max_core_mismatches']} substitution(s) from a parent with "
           f">= {settings['min_parent_ratio']}x reads.")
@@ -719,7 +753,8 @@ def main():
             print(f"  Unique barcodes after collapsing:         {stats['collapsed_unique_barcodes']:,}")
             print(f"  Real unique barcodes:                     {stats['real_unique_barcodes']:,}")
             if flank_artifact_settings:
-                print(f"  Flank-artifact barcodes flagged not real: {stats['flank_artifact_barcodes']:,} "
+                verb = "merged into parents" if flank_artifact_settings["action"] == "merge" else "flagged not real"
+                print(f"  Flank-artifact barcodes {verb}: {stats['flank_artifact_barcodes']:,} "
                       f"({stats['flank_artifact_reads']:,} reads)")
             if collapse_barcodes and stats["starcode_unclustered_barcodes"]:
                 print(f"  Barcodes not sent to starcode:            {stats['starcode_unclustered_barcodes']:,}")

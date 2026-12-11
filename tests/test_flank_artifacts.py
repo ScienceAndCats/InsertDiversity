@@ -19,6 +19,8 @@ DN = "GTGCCCCACAAGAGGTT"
 PARENT = "TCACATCAACGTCAGGTTGCTTGA"
 OTHER = "GGCCACTATAGTTGTGGTGGGATC"
 SETTINGS = dict(upstream=UP, downstream=DN, max_upstream_extra=7, max_downstream_extra=6)
+FLAG_ONLY = {**SETTINGS, "action": "flag"}
+MERGE = {**SETTINGS, "action": "merge"}
 
 
 def clusters(counts, members=None):
@@ -73,7 +75,7 @@ class FlankArtifactTests(unittest.TestCase):
         info[PARENT]["is_real"] = False
         self.assertEqual(flag_flank_artifacts(info, **SETTINGS), {})
 
-    def test_report_columns_and_real_flag(self):
+    def test_flag_mode_report_columns_and_real_flag(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)
             in_csv = tmp / "s_bun_matches.csv"
@@ -89,7 +91,7 @@ class FlankArtifactTests(unittest.TestCase):
                 min_barcode_len=1, max_barcode_len=100, include_empty=False, min_real_barcode_count=3,
                 collapse_barcodes=False, collapse_max_distance=3, starcode_path="", starcode_cluster_ratio=3.0,
                 starcode_clustering_algorithm="message_passing", starcode_threads=1,
-                flank_artifact_settings=SETTINGS,
+                flank_artifact_settings=FLAG_ONLY,
             )
             with open(report, newline="") as fh:
                 by_bc = {r["barcode"]: r for r in csv.DictReader(fh)}
@@ -125,7 +127,8 @@ class FlankArtifactTests(unittest.TestCase):
                 return stats, {r["barcode"]: r for r in csv.DictReader(fh)}
 
     def test_min_real_count_and_not_real_reasons_without_collapsing(self):
-        stats, rep = self.run_report([PARENT] * 20 + ["GCAGCG" + PARENT] * 3 + [OTHER] * 2, collapse=False)
+        stats, rep = self.run_report([PARENT] * 20 + ["GCAGCG" + PARENT] * 3 + [OTHER] * 2, collapse=False,
+                                     flank=FLAG_ONLY)
         self.assertEqual(stats["real_unique_barcodes"], 1)
         self.assertEqual(rep[PARENT]["not_real_reason"], "")
         self.assertEqual(rep["GCAGCG" + PARENT]["not_real_reason"], "flank_artifact")
@@ -149,6 +152,44 @@ class FlankArtifactTests(unittest.TestCase):
         stats, rep = self.run_report(rows, collapse=True, min_real=1)
         self.assertEqual(rep[singleton]["is_real_barcode"], "true")
         self.assertEqual(stats["real_unique_barcodes"], 3)
+
+    def test_merge_mode_folds_artifact_reads_into_parent(self):
+        art_up, art_dn = "GCAGCG" + PARENT, PARENT + "GTGCCA"
+        rows = [PARENT] * 20 + [art_up] * 3 + [art_dn] * 2 + [OTHER] * 4
+        stats, rep = self.run_report(rows, collapse=False, flank=MERGE)
+        self.assertNotIn(art_up, rep)
+        self.assertNotIn(art_dn, rep)
+        parent = rep[PARENT]
+        self.assertEqual(parent["count"], "25")
+        self.assertEqual(parent["exact_count"], "20")
+        self.assertEqual(parent["is_real_barcode"], "true")
+        self.assertEqual(set(parent["collapsed_from_barcodes"].split(";")), {art_up, art_dn})
+        self.assertEqual(parent["collapsed_from_exact_counts"], "3;2")
+        self.assertEqual(set(parent["merged_flank_artifacts"].split(";")), {art_up, art_dn})
+        self.assertEqual(parent["merged_flank_artifact_reads"], "5")
+        self.assertAlmostEqual(float(parent["percent"]), 100 * 25 / 29, places=4)
+        self.assertEqual(rep[OTHER]["merged_flank_artifacts"], "")
+        self.assertEqual(stats["flank_artifact_barcodes"], 2)
+        self.assertEqual(stats["flank_artifact_reads"], 5)
+        self.assertEqual(stats["collapsed_unique_barcodes"], 2)
+        self.assertEqual(sum(stats["barcode_counts"].values()), 29)  # no reads lost
+
+    def test_merge_can_lift_parent_over_min_real_count(self):
+        # Parent alone (2 reads) is below min_real_barcode_count; with its artifact it reaches 3.
+        stats, rep = self.run_report([PARENT] * 2 + ["GCAGCG" + PARENT], collapse=False, flank=MERGE)
+        self.assertEqual(rep[PARENT]["count"], "3")
+        self.assertEqual(rep[PARENT]["is_real_barcode"], "true")
+
+    @unittest.skipUnless(shutil.which("starcode"), "Requires starcode on PATH")
+    def test_merge_keeps_artifact_starcode_variants(self):
+        art = "GCAGCG" + PARENT
+        art_variant = art[:15] + ("A" if art[15] != "A" else "C") + art[16:]
+        rows = [PARENT] * 40 + [art] * 9 + [art_variant] * 1 + [OTHER] * 5
+        stats, rep = self.run_report(rows, collapse=True, flank=MERGE)
+        self.assertEqual(rep[PARENT]["count"], "50")
+        self.assertIn(art_variant, rep[PARENT]["collapsed_from_barcodes"].split(";"))
+        self.assertEqual(rep[PARENT]["merged_flank_artifact_reads"], "10")
+        self.assertEqual(sum(stats["barcode_counts"].values()), 55)
 
     def test_disabled_settings_leave_report_unchanged(self):
         info = clusters({PARENT: 1000, "GCAGCG" + PARENT: 5})

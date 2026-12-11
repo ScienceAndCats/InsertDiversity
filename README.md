@@ -37,7 +37,7 @@ InsertDiversity scans Illumina FASTQ files to identify reads containing user-def
   * A per-barcode real flag, and a `not_real_reason` column (`below_min_real_barcode_count`, `flank_artifact`, `empty_barcode` or `non_acgt_barcode`) for rows that are not real.
   * Length deviation from the expected barcode length.
   * Cluster columns showing exact count, collapsed count, how many variants were collapsed, and which exact barcodes were merged by Starcode.
-  * Flank-artifact flagging: barcodes that are a more abundant barcode plus leftover flank bases are marked not real (see below).
+  * Flank-artifact merging: barcodes that are a more abundant barcode plus leftover flank bases are merged into that barcode, like Starcode variants (see below).
 * Uses file-level threading when multiple bun-match CSVs are available.
 
 ### Step 3 — Ordered Barcode Sample Analysis
@@ -167,7 +167,7 @@ Important barcode extraction and collapsing settings include:
 * `starcode_clustering_algorithm`: one of `message_passing`, `spheres`, or `connected_components`.
 * `starcode_threads`: thread count passed to each Starcode process. The default is `1` because `barcode_from_bun_csv.py` already parallelizes across input files.
 
-#### Flank-artifact flagging
+#### Flank-artifact merging
 
 `bun_extract.py` anchors each flank on its longest *exact* partial match (at least `min_match` bases). A PCR or
 sequencing error in the barcode-proximal end of a flank therefore stops the match early, and the remaining flank
@@ -177,12 +177,22 @@ clusters and they would otherwise count as extra real barcodes.
 
 After collapsing, each real cluster is checked: if removing a prefix that matches the end of the upstream flank and/or
 a suffix that matches the start of the downstream flank leaves a core equal to (or 1 substitution from) a sequence in
-a more abundant real cluster, the cluster is marked `is_real_barcode=false`. Its reads are kept in the report. The
-report columns `flank_artifact_of`, `flank_artifact_upstream_fragment` and `flank_artifact_downstream_fragment` record
-the parent barcode and the removed flank bases; the file summary adds `flank_artifact_barcodes` and
-`flank_artifact_reads`.
+a more abundant real cluster, the cluster is a flank artifact of that parent.
 
-* `flag_flank_artifacts`: enable flagging (default `true`). Flank sequences and `min_match` are read from
+By default (`flank_artifact_action: merge`) the artifact is consolidated into its parent the same way Starcode
+consolidates variants: its reads are added to the parent's `count`, its exact sequences (including any Starcode
+variants of the artifact) are listed in the parent's `collapsed_from_barcodes`, and its own row is removed. The
+parent's `merged_flank_artifacts` and `merged_flank_artifact_reads` columns record what was merged. Merging happens
+before the `min_real_barcode_count` check, so merged reads count toward the parent reaching that threshold.
+
+With `flank_artifact_action: flag` the artifact keeps its own row and reads but is marked `is_real_barcode=false`,
+with `not_real_reason=flank_artifact`, `flank_artifact_of` (the parent) and the removed
+`flank_artifact_upstream_fragment`/`flank_artifact_downstream_fragment`.
+
+In both modes the file summary reports `flank_artifact_barcodes` and `flank_artifact_reads`.
+
+* `flag_flank_artifacts`: enable flank-artifact detection (default `true`).
+* `flank_artifact_action`: `merge` (default) folds artifacts into their parent; `flag` only marks them not real. Flank sequences and `min_match` are read from
   `scripts.bun_extract.config`; set `upstream`/`downstream`/`min_match` in this step's config to override.
 * `flank_artifact_max_extra_bases`: most flank bases that may remain on each side. `auto` (default) uses
   `len(flank) - min_match`, the most an exact partial match of `min_match` bases can leave behind.
