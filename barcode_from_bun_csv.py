@@ -24,7 +24,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Dict, Iterable, Optional, Tuple
 
-from config_helpers import available_threads, configured_threads, load_script_config, run_cli
+from config_helpers import available_threads, configured_threads, load_config_file, load_script_config, run_cli
 
 
 def safe_int(x: str) -> Optional[int]:
@@ -248,6 +248,114 @@ def run_starcode_collapse(
     return collapsed_counts, cluster_info
 
 
+def count_mismatches(a: str, b: str) -> int:
+    return sum(1 for x, y in zip(a, b) if x != y)
+
+
+def hamming1_neighbors(seq: str) -> Iterable[str]:
+    for i, base in enumerate(seq):
+        for alt in "ACGT":
+            if alt != base:
+                yield seq[:i] + alt + seq[i + 1 :]
+
+
+def flag_flank_artifacts(
+    cluster_info: Dict[str, dict],
+    upstream: str,
+    downstream: str,
+    max_upstream_extra: int,
+    max_downstream_extra: int,
+    max_flank_mismatches: int = 1,
+    max_core_mismatches: int = 1,
+    min_parent_ratio: float = 2.0,
+) -> Dict[str, dict]:
+    """Flag barcodes that are a more abundant barcode plus leftover flank bases.
+
+    bun_extract anchors each flank on its longest EXACT partial match. A PCR or
+    sequencing error near the barcode-proximal end of a flank therefore leaves the
+    erroneous flank bases attached to the barcode, e.g. upstream ...TCAGCG read as
+    ...GCAGCG yields GCAGCG+BARCODE. Such strings are several edits from their parent,
+    so Starcode keeps them as separate clusters.
+
+    A cluster is flagged when stripping a prefix that matches the end of `upstream`
+    and/or a suffix that matches the start of `downstream` (each with at most
+    `max_flank_mismatches` substitutions) leaves a core that equals, or is within
+    `max_core_mismatches` substitutions of, a sequence in a real, non-artifact
+    cluster with at least `min_parent_ratio` times as many reads.
+
+    Mutates cluster_info in place: sets is_real False and records
+    flank_artifact_of / flank_artifact_upstream_fragment /
+    flank_artifact_downstream_fragment. Returns {artifact: info} for flagged clusters.
+    """
+    upstream = (upstream or "").upper()
+    downstream = (downstream or "").upper()
+    max_up = max(0, min(max_upstream_extra, len(upstream)))
+    max_dn = max(0, min(max_downstream_extra, len(downstream)))
+    if max_up == 0 and max_dn == 0:
+        return {}
+
+    # Every exact sequence in a cluster maps to that cluster's canonical barcode.
+    member_to_canonical: Dict[str, str] = {}
+    for canonical, cluster in cluster_info.items():
+        for member in cluster["members"]:
+            member_to_canonical.setdefault(member, canonical)
+
+    # Valid flank fragments: upstream suffixes / downstream prefixes with few mismatches.
+    def fragment_ok(fragment: str, reference: str) -> Optional[int]:
+        mm = count_mismatches(fragment, reference)
+        return mm if mm <= max_flank_mismatches else None
+
+    flagged: Dict[str, dict] = {}
+    by_abundance = sorted(cluster_info, key=lambda bc: (-cluster_info[bc]["collapsed_count"], bc))
+    for candidate in by_abundance:
+        cluster = cluster_info[candidate]
+        if not cluster["is_real"] or not candidate:
+            continue
+        count = cluster["collapsed_count"]
+        best = None
+        for u in range(0, max_up + 1):
+            if u >= len(candidate):
+                break
+            up_frag = candidate[:u]
+            up_mm = fragment_ok(up_frag, upstream[len(upstream) - u :]) if u else 0
+            if up_mm is None:
+                continue
+            for d in range(0, max_dn + 1):
+                if u == 0 and d == 0:
+                    continue
+                if u + d >= len(candidate):
+                    break
+                dn_frag = candidate[len(candidate) - d :] if d else ""
+                dn_mm = fragment_ok(dn_frag, downstream[:d]) if d else 0
+                if dn_mm is None:
+                    continue
+                core = candidate[u : len(candidate) - d]
+                lookups = [(core, 0)]
+                if max_core_mismatches >= 1:
+                    lookups += [(n, 1) for n in hamming1_neighbors(core)]
+                for seq, core_mm in lookups:
+                    parent = member_to_canonical.get(seq)
+                    if parent is None or parent == candidate or parent in flagged:
+                        continue
+                    parent_cluster = cluster_info[parent]
+                    if not parent_cluster["is_real"]:
+                        continue
+                    if parent_cluster["collapsed_count"] < min_parent_ratio * count:
+                        continue
+                    score = (core_mm, up_mm + dn_mm, -(u + d))
+                    if best is None or score < best[0]:
+                        best = (score, parent, up_frag, dn_frag)
+                    break  # lookups are ordered exact-first; first hit is best for this split
+        if best:
+            _, parent, up_frag, dn_frag = best
+            cluster["is_real"] = False
+            cluster["flank_artifact_of"] = parent
+            cluster["flank_artifact_upstream_fragment"] = up_frag
+            cluster["flank_artifact_downstream_fragment"] = dn_frag
+            flagged[candidate] = {"parent": parent, "upstream_fragment": up_frag, "downstream_fragment": dn_frag}
+    return flagged
+
+
 def process_one_csv(
     in_csv: Path,
     out_csv: Path,
@@ -263,6 +371,7 @@ def process_one_csv(
     starcode_cluster_ratio: float,
     starcode_clustering_algorithm: str,
     starcode_threads: int,
+    flank_artifact_settings: Optional[dict] = None,
 ):
     barcode_counts = Counter()
     total_rows = 0
@@ -338,11 +447,26 @@ def process_one_csv(
                 "members": [barcode],
                 "member_exact_counts": {barcode: count},
                 "max_distance": 0,
-                "is_real": count >= min_real_barcode_count,
+                "is_real": True,  # minimum-count rule is applied below for both modes
                 "not_clustered_reason": "",
             }
             for barcode, count in barcode_counts.items()
         }
+
+    flank_artifacts = flag_flank_artifacts(cluster_info, **flank_artifact_settings) if flank_artifact_settings else {}
+
+    # A real barcode must also have at least min_real_barcode_count reads (after collapsing,
+    # when enabled). Set min_real_barcode_count to 1 to accept every Starcode canonical cluster.
+    for cluster in cluster_info.values():
+        if cluster["not_clustered_reason"]:
+            cluster["not_real_reason"] = cluster["not_clustered_reason"]
+        elif cluster.get("flank_artifact_of"):
+            cluster["not_real_reason"] = "flank_artifact"
+        elif cluster["collapsed_count"] < min_real_barcode_count:
+            cluster["is_real"] = False
+            cluster["not_real_reason"] = "below_min_real_barcode_count"
+        else:
+            cluster["not_real_reason"] = ""
 
     with open(out_barcode_report, "w", newline="") as f_rep:
         rep_fields = [
@@ -353,6 +477,7 @@ def process_one_csv(
             "percent",
             "is_real_barcode",
             "real_barcode_method",
+            "not_real_reason",
             "min_real_barcode_count",
             "expected_barcode_len",
             "len_minus_expected",
@@ -367,6 +492,9 @@ def process_one_csv(
             "not_clustered_reason",
             "collapsed_from_barcodes",
             "collapsed_from_exact_counts",
+            "flank_artifact_of",
+            "flank_artifact_upstream_fragment",
+            "flank_artifact_downstream_fragment",
         ]
         rep = csv.DictWriter(f_rep, fieldnames=rep_fields)
         rep.writeheader()
@@ -388,7 +516,10 @@ def process_one_csv(
                     "exact_count": cluster["exact_count"],
                     "percent": round(100.0 * count / denom, 6),
                     "is_real_barcode": "true" if cluster["is_real"] else "false",
-                    "real_barcode_method": "starcode_canonical_cluster" if collapse_barcodes else "min_real_barcode_count",
+                    "real_barcode_method": (
+                        "starcode_canonical_cluster+min_real_barcode_count" if collapse_barcodes else "min_real_barcode_count"
+                    ),
+                    "not_real_reason": cluster["not_real_reason"],
                     "min_real_barcode_count": min_real_barcode_count,
                     "expected_barcode_len": expected_len,
                     "len_minus_expected": blen - expected_len,
@@ -405,6 +536,9 @@ def process_one_csv(
                     "collapsed_from_exact_counts": ";".join(
                         str(cluster["member_exact_counts"][member]) for member in members[1:]
                     ),
+                    "flank_artifact_of": cluster.get("flank_artifact_of", ""),
+                    "flank_artifact_upstream_fragment": cluster.get("flank_artifact_upstream_fragment", ""),
+                    "flank_artifact_downstream_fragment": cluster.get("flank_artifact_downstream_fragment", ""),
                 }
             )
 
@@ -425,7 +559,60 @@ def process_one_csv(
         "min_collapsed_barcode_count": min(report_counts.values()) if report_counts else 0,
         "collapsed_variants": len(barcode_counts) - len(report_counts),
         "starcode_unclustered_barcodes": sum(1 for cluster in cluster_info.values() if cluster["not_clustered_reason"]),
+        "flank_artifact_barcodes": len(flank_artifacts),
+        "flank_artifact_reads": sum(cluster_info[bc]["collapsed_count"] for bc in flank_artifacts),
     }
+
+
+def resolve_flank_artifact_settings(cfg: dict, cfg_path: Path) -> Optional[dict]:
+    """Build flag_flank_artifacts() keyword arguments, or None when disabled.
+
+    Flank sequences and min_match come from this step's config if set, otherwise
+    from scripts.bun_extract.config of the same consolidated config.
+    """
+    if not parse_bool(cfg.get("flag_flank_artifacts", True), default=True):
+        return None
+
+    bun_cfg: dict = {}
+    full_cfg = load_config_file(cfg_path)
+    scripts = full_cfg.get("scripts")
+    if isinstance(scripts, dict) and isinstance(scripts.get("bun_extract"), dict):
+        bun_cfg = scripts["bun_extract"].get("config") or {}
+
+    upstream = str(cfg.get("upstream") or bun_cfg.get("upstream") or "").strip().upper()
+    downstream = str(cfg.get("downstream") or bun_cfg.get("downstream") or "").strip().upper()
+    if not upstream or not downstream:
+        print("WARNING: flag_flank_artifacts is on but upstream/downstream flank sequences were not found "
+              "in this step's config or in scripts.bun_extract.config; flank-artifact flagging is skipped.")
+        return None
+
+    # bun_extract anchors on an exact partial match of >= min_match bases, so at most
+    # len(flank) - min_match flank bases can be left attached to the barcode.
+    min_match = int(cfg.get("min_match", bun_cfg.get("min_match", 11)))
+    max_extra = cfg.get("flank_artifact_max_extra_bases", "auto")
+    if max_extra in (None, "", "auto"):
+        max_up, max_dn = max(0, len(upstream) - min_match), max(0, len(downstream) - min_match)
+    else:
+        max_up = max_dn = int(max_extra)
+
+    settings = {
+        "upstream": upstream,
+        "downstream": downstream,
+        "max_upstream_extra": max_up,
+        "max_downstream_extra": max_dn,
+        "max_flank_mismatches": int(cfg.get("flank_artifact_max_mismatches", 1)),
+        "max_core_mismatches": int(cfg.get("flank_artifact_max_core_mismatches", 1)),
+        "min_parent_ratio": float(cfg.get("flank_artifact_min_parent_ratio", 2.0)),
+    }
+    if settings["max_flank_mismatches"] < 0 or settings["max_core_mismatches"] not in (0, 1):
+        raise ValueError("flank_artifact_max_mismatches must be >= 0; flank_artifact_max_core_mismatches must be 0 or 1")
+    if settings["min_parent_ratio"] < 1:
+        raise ValueError("flank_artifact_min_parent_ratio must be >= 1")
+    print(f"Flank-artifact flagging: up to {max_up} upstream / {max_dn} downstream extra bases, "
+          f"<= {settings['max_flank_mismatches']} mismatch(es) per flank fragment, "
+          f"core <= {settings['max_core_mismatches']} substitution(s) from a parent with "
+          f">= {settings['min_parent_ratio']}x reads.")
+    return settings
 
 
 def main():
@@ -456,6 +643,8 @@ def main():
     if collapse_barcodes:
         validate_starcode_config(collapse_max_distance, starcode_cluster_ratio, starcode_threads)
         starcode_path = resolve_starcode_path(starcode_path)
+
+    flank_artifact_settings = resolve_flank_artifact_settings(cfg, cfg_path)
 
     input_csvs = [Path(p) for p in discover_input_csvs(cfg)]
 
@@ -514,6 +703,7 @@ def main():
                 starcode_cluster_ratio=starcode_cluster_ratio,
                 starcode_clustering_algorithm=starcode_clustering_algorithm,
                 starcode_threads=starcode_threads,
+                flank_artifact_settings=flank_artifact_settings,
             ): item
             for item in output_plan
         }
@@ -528,6 +718,9 @@ def main():
             print(f"  Unique barcodes (all extracted):          {stats['unique_barcodes']:,}")
             print(f"  Unique barcodes after collapsing:         {stats['collapsed_unique_barcodes']:,}")
             print(f"  Real unique barcodes:                     {stats['real_unique_barcodes']:,}")
+            if flank_artifact_settings:
+                print(f"  Flank-artifact barcodes flagged not real: {stats['flank_artifact_barcodes']:,} "
+                      f"({stats['flank_artifact_reads']:,} reads)")
             if collapse_barcodes and stats["starcode_unclustered_barcodes"]:
                 print(f"  Barcodes not sent to starcode:            {stats['starcode_unclustered_barcodes']:,}")
             print(f"  Augmented CSV written to:                 {item['out_csv']}")
@@ -601,6 +794,8 @@ def main():
             "starcode_clustering_algorithm",
             "starcode_threads",
             "starcode_unclustered_barcodes",
+            "flank_artifact_barcodes",
+            "flank_artifact_reads",
         ]
         writer = csv.DictWriter(f_summary, fieldnames=fields)
         writer.writeheader()
@@ -647,6 +842,8 @@ def main():
                     "starcode_clustering_algorithm": starcode_clustering_algorithm if collapse_barcodes else "",
                     "starcode_threads": starcode_threads if collapse_barcodes else "",
                     "starcode_unclustered_barcodes": stats["starcode_unclustered_barcodes"],
+                    "flank_artifact_barcodes": stats["flank_artifact_barcodes"] if flank_artifact_settings else "",
+                    "flank_artifact_reads": stats["flank_artifact_reads"] if flank_artifact_settings else "",
                 }
             )
     print(f"Per-file summary report:                    {out_file_summary}")

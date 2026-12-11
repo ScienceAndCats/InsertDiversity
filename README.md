@@ -31,12 +31,13 @@ InsertDiversity scans Illumina FASTQ files to identify reads containing user-def
 
   * Unique barcode count across all extracted barcodes.
   * Optional abundance-aware collapsing of likely sequencing-error barcodes into nearby, more abundant parent barcodes using Starcode.
-  * Real unique barcode count from Starcode canonical clusters when collapsing is enabled.
+  * Real unique barcode count: Starcode canonical clusters (when collapsing is enabled) with at least `min_real_barcode_count` reads.
   * Frequency per barcode.
   * Percent abundance.
-  * A per-barcode flag showing whether the row is a Starcode canonical cluster.
+  * A per-barcode real flag, and a `not_real_reason` column (`below_min_real_barcode_count`, `flank_artifact`, `empty_barcode` or `non_acgt_barcode`) for rows that are not real.
   * Length deviation from the expected barcode length.
   * Cluster columns showing exact count, collapsed count, how many variants were collapsed, and which exact barcodes were merged by Starcode.
+  * Flank-artifact flagging: barcodes that are a more abundant barcode plus leftover flank bases are marked not real (see below).
 * Uses file-level threading when multiple bun-match CSVs are available.
 
 ### Step 3 — Ordered Barcode Sample Analysis
@@ -158,13 +159,36 @@ Important barcode extraction and collapsing settings include:
 * `min_barcode_len`: minimum extracted barcode length to count when `include_empty_barcodes` is `false`.
 * `max_barcode_len`: maximum extracted barcode length to count. Barcodes longer than this are discarded before count reports and Starcode collapsing. The default is `100`.
 * `include_empty_barcodes`: if `true`, rows with an extracted barcode length value are counted even when the barcode string is empty. If `false`, only barcodes at least `min_barcode_len` bases long are counted.
-* `min_real_barcode_count`: legacy minimum-count rule used only when `collapse_barcodes` is `false`.
+* `min_real_barcode_count`: minimum reads for a barcode to be called real (default `3`). With `collapse_barcodes: true` this is applied to the collapsed Starcode cluster count, so a real barcode must be a canonical cluster **and** reach this count. Set it to `1` to treat every canonical cluster as real (the behavior before 2026-12-11).
 * `collapse_barcodes`: enables abundance-aware barcode collapsing before the per-file barcode count report is written. When enabled, report rows represent Starcode canonical parent barcodes rather than every exact observed barcode string.
 * `starcode_path`: executable name or path for `starcode`. The script errors immediately if this cannot be found while collapsing is enabled.
 * `starcode_distance`: maximum Levenshtein edit distance passed to Starcode with `-d`. A value of `1` collapses one substitution, insertion, or deletion away; `2` allows up to two edits.
 * `starcode_cluster_ratio`: abundance ratio passed to Starcode with `-r` in message-passing mode. For example, `3` means a candidate variant with 5 reads can collapse into a parent only if the parent has more than 15 reads.
 * `starcode_clustering_algorithm`: one of `message_passing`, `spheres`, or `connected_components`.
 * `starcode_threads`: thread count passed to each Starcode process. The default is `1` because `barcode_from_bun_csv.py` already parallelizes across input files.
+
+#### Flank-artifact flagging
+
+`bun_extract.py` anchors each flank on its longest *exact* partial match (at least `min_match` bases). A PCR or
+sequencing error in the barcode-proximal end of a flank therefore stops the match early, and the remaining flank
+bases stay attached to the barcode. For example, with upstream `...GAGCTCAGCG`, a read containing `...GAGCGCAGCG`
+yields `GCAGCG` + barcode. These strings are several edits from the real barcode, so Starcode keeps them as separate
+clusters and they would otherwise count as extra real barcodes.
+
+After collapsing, each real cluster is checked: if removing a prefix that matches the end of the upstream flank and/or
+a suffix that matches the start of the downstream flank leaves a core equal to (or 1 substitution from) a sequence in
+a more abundant real cluster, the cluster is marked `is_real_barcode=false`. Its reads are kept in the report. The
+report columns `flank_artifact_of`, `flank_artifact_upstream_fragment` and `flank_artifact_downstream_fragment` record
+the parent barcode and the removed flank bases; the file summary adds `flank_artifact_barcodes` and
+`flank_artifact_reads`.
+
+* `flag_flank_artifacts`: enable flagging (default `true`). Flank sequences and `min_match` are read from
+  `scripts.bun_extract.config`; set `upstream`/`downstream`/`min_match` in this step's config to override.
+* `flank_artifact_max_extra_bases`: most flank bases that may remain on each side. `auto` (default) uses
+  `len(flank) - min_match`, the most an exact partial match of `min_match` bases can leave behind.
+* `flank_artifact_max_mismatches`: substitutions allowed in each leftover flank fragment versus the true flank (default `1`).
+* `flank_artifact_max_core_mismatches`: substitutions allowed between the remaining core and the parent, `0` or `1` (default `1`).
+* `flank_artifact_min_parent_ratio`: the parent cluster must have at least this many times the artifact's reads (default `2`).
 
 ### 3. Compare barcodes across ordered samples
 
